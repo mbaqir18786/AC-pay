@@ -78,11 +78,11 @@ db.exec(`
 `);
 console.log('[✓] KickStart registration schema initialized.');
 
-// Ticket Definitions & Official Prices
+// Ticket Definitions & Trial Prices (₹1 / ₹2 / ₹3)
 const TICKET_DEFS = {
-  tech: { id: 'tech', name: 'Technical Interview', price: 50, desc: 'Technical domain round covering DSA, System Design, and Core Branch concepts.', tags: 'Core / Tech', badge: 'Popular', icon: '💻' },
-  'non-tech': { id: 'non-tech', name: 'Non-Technical Interview', price: 40, desc: 'Managerial, behavioral, case study, and HR preparation with corporate alumni leaders.', tags: 'Consulting / Product / HR', badge: 'Essential', icon: '📊' },
-  mock: { id: 'mock', name: 'Mock Interview', price: 30, desc: 'Full-simulation trial interview with real-time alumni feedback and scoring rubrics.', tags: 'Aptitude + Simulation + GD', badge: 'Recommended', icon: '🎯' }
+  tech: { id: 'tech', name: 'Technical Interview', price: Number(process.env.KICKSTART_PRICE_TECH || 1), desc: 'Technical domain round covering DSA, System Design, and Core Branch concepts.', tags: 'Core / Tech', badge: 'Popular', icon: '💻' },
+  'non-tech': { id: 'non-tech', name: 'Non-Technical Interview', price: Number(process.env.KICKSTART_PRICE_NON_TECH || 2), desc: 'Managerial, behavioral, case study, and HR preparation with corporate alumni leaders.', tags: 'Consulting / Product / HR', badge: 'Essential', icon: '📊' },
+  mock: { id: 'mock', name: 'Mock Interview', price: Number(process.env.KICKSTART_PRICE_MOCK || 3), desc: 'Full-simulation trial interview with real-time alumni feedback and scoring rubrics.', tags: 'Aptitude + Simulation + GD', badge: 'Recommended', icon: '🎯' }
 };
 
 // KickStart API Request Handler
