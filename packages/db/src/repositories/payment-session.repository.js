@@ -97,6 +97,31 @@ export class PaymentSessionRepository {
       const now = new Date();
       const nowIso = now.toISOString();
 
+      if (process.env.YOUPI_DISABLE_QUEUE === 'true') {
+        const existingSession = this.findById(sessionId);
+        if (existingSession?.status === PaymentStatus.ACTIVE) {
+          return {
+            status: PaymentStatus.ACTIVE,
+            queuePosition: 0,
+            expiresAt: existingSession.expiresAt || new Date(now.getTime() + durationMs)
+          };
+        }
+        if (existingSession?.status && !isValidTransition(existingSession.status, PaymentStatus.ACTIVE)) {
+          throw new Error(`Illegal payment state transition: cannot move from '${existingSession.status}' to 'ACTIVE'.`);
+        }
+        const expiresAt = new Date(now.getTime() + durationMs).toISOString();
+        this.db.execute(`
+          UPDATE payment_sessions
+          SET status = ?, slot_acquired_at = COALESCE(slot_acquired_at, ?), expires_at = ?, queue_position = 0, updated_at = ?
+          WHERE id = ?
+        `, [PaymentStatus.ACTIVE, nowIso, expiresAt, nowIso, sessionId]);
+        return {
+          status: PaymentStatus.ACTIVE,
+          queuePosition: 0,
+          expiresAt: new Date(expiresAt)
+        };
+      }
+
       // Check for current active or processing session on this receiving account
       let activeRow = this.db.queryOne(`
         SELECT id, status, expires_at, processing_expires_at

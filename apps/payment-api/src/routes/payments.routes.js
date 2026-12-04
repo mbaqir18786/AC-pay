@@ -323,7 +323,7 @@ export function registerPaymentRoutes(server, ctx) {
     }
 
     // Check if customer already has an active payment session on another device (CASE 3)
-    if (customerId && ctx.sessionRepo) {
+    if (process.env.YOUPI_DISABLE_QUEUE !== 'true' && customerId && ctx.sessionRepo) {
       const activeForCust = ctx.sessionRepo.findActiveForCustomer ? ctx.sessionRepo.findActiveForCustomer(customerId) : null;
       if (activeForCust) {
         if (activeForCust.deviceId && (!deviceId || deviceId !== activeForCust.deviceId)) {

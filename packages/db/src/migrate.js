@@ -17,8 +17,17 @@ const __dirname = path.dirname(__filename);
  */
 export function runMigrations(targetDb) {
   const db = targetDb || getDatabase();
+  const disableQueue = process.env.YOUPI_DISABLE_QUEUE === 'true';
   const schemaPath = path.join(__dirname, 'sqlite-schema.sql');
-  const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+  const rawSchemaSql = fs.readFileSync(schemaPath, 'utf8');
+  const schemaSql = disableQueue
+    ? rawSchemaSql.replace(/CREATE\s+UNIQUE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+idx_one_slot_per_receiving_account[\s\S]*?;/gi, '')
+    : rawSchemaSql;
+
+  if (disableQueue) {
+    try { db.exec("DROP INDEX IF EXISTS idx_one_slot_per_receiving_account;"); } catch {}
+    try { db.exec("DROP INDEX IF EXISTS idx_single_active_session;"); } catch {}
+  }
 
   // Detect if customers table has an obsolete schema (phone_number/merchant_id instead of email/mobile_number, or password_hash NOT NULL).
   // The old table is only rebuilt when it holds no customers: a schema mismatch must never destroy customer data.
@@ -70,23 +79,25 @@ export function runMigrations(targetDb) {
   try { db.exec('ALTER TABLE payment_sessions ADD COLUMN manual_review_reason TEXT;'); } catch {}
 
   // Phase 9C/9D: Preflight conflict check for existing databases prior to applying DDL / indexes
-  try {
-    const hasSessions = db.query ? db.queryOne("SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='payment_sessions'") : null;
-    if (hasSessions && Number(hasSessions.count) > 0) {
-      const conflicts = db.query(`
-        SELECT receiving_account_id, COUNT(*) as active_count
-        FROM payment_sessions
-        WHERE status IN ('ACTIVE', 'PROCESSING')
-        GROUP BY receiving_account_id
-        HAVING COUNT(*) > 1
-      `);
-      if (conflicts && conflicts.length > 0) {
-        throw new Error(`[migrate] Cannot apply idx_single_active_session: Detected ${conflicts.length} receiving account(s) with multiple active/processing sessions: ${JSON.stringify(conflicts)}`);
+  if (!disableQueue) {
+    try {
+      const hasSessions = db.query ? db.queryOne("SELECT count(*) as count FROM sqlite_master WHERE type='table' AND name='payment_sessions'") : null;
+      if (hasSessions && Number(hasSessions.count) > 0) {
+        const conflicts = db.query(`
+          SELECT receiving_account_id, COUNT(*) as active_count
+          FROM payment_sessions
+          WHERE status IN ('ACTIVE', 'PROCESSING')
+          GROUP BY receiving_account_id
+          HAVING COUNT(*) > 1
+        `);
+        if (conflicts && conflicts.length > 0) {
+          throw new Error(`[migrate] Cannot apply idx_single_active_session: Detected ${conflicts.length} receiving account(s) with multiple active/processing sessions: ${JSON.stringify(conflicts)}`);
+        }
       }
-    }
-  } catch (err) {
-    if (err.message && err.message.includes('Cannot apply idx_single_active_session')) {
-      throw err;
+    } catch (err) {
+      if (err.message && err.message.includes('Cannot apply idx_single_active_session')) {
+        throw err;
+      }
     }
   }
 
@@ -126,7 +137,11 @@ export function runMigrations(targetDb) {
   try { db.exec("ALTER TABLE payment_sessions ADD COLUMN verification_tag TEXT DEFAULT 'UNVERIFIED';"); } catch {}
   try { db.exec("ALTER TABLE payment_sessions ADD COLUMN attempt_id TEXT;"); } catch {}
   try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_single_active_session_per_order ON payment_sessions (merchant_id, order_id) WHERE status NOT IN ('FAILED', 'EXPIRED', 'CANCELLED');"); } catch {}
-  try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_one_slot_per_receiving_account ON payment_sessions (receiving_account_id) WHERE status IN ('ACTIVE', 'PROCESSING') AND receiving_account_id IS NOT NULL;"); } catch {}
+  if (!disableQueue) {
+    try { db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_one_slot_per_receiving_account ON payment_sessions (receiving_account_id) WHERE status IN ('ACTIVE', 'PROCESSING') AND receiving_account_id IS NOT NULL;"); } catch {}
+  } else {
+    try { db.exec("DROP INDEX IF EXISTS idx_one_slot_per_receiving_account;"); } catch {}
+  }
   try { db.exec("CREATE INDEX IF NOT EXISTS idx_payment_sessions_order ON payment_sessions (merchant_id, order_id, created_at);"); } catch {}
   try { db.exec("CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_retry ON webhook_deliveries (is_successful, next_retry_at);"); } catch {}
   try { db.exec("ALTER TABLE payment_receiving_accounts ADD COLUMN is_merchant_enabled INTEGER NOT NULL DEFAULT 1;"); } catch {}

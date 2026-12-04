@@ -12,6 +12,7 @@ process.env.YOUPI_ALLOW_LOCALHOST_MODE = 'true';
 process.env.USE_SQLITE_FALLBACK = 'true';
 process.env.ADMIN_PIN = process.env.ADMIN_PIN || '2026';
 process.env.YOUPI_ENFORCE_OBSERVER_HEALTH = 'false';
+process.env.YOUPI_DISABLE_QUEUE = 'true';
 process.env.YOUPI_ALLOWED_RETURN_ORIGINS = 'https://kickstart-drab.vercel.app,http://localhost:5173,http://127.0.0.1:5173,http://localhost:5050';
 
 console.log('============================================================');
@@ -41,7 +42,8 @@ try {
   `, [defaultMerchantId]);
   db.run(`UPDATE devices SET status = 'ACTIVE' WHERE status != 'ACTIVE';`);
   db.run(`UPDATE customers SET banned_at = NULL, ban_reason = NULL;`);
-  console.log('[✓] Configured primary payee to baqirab224@okaxis (Alumni Cell KJSSE) and unblocked all devices.');
+  db.run(`UPDATE payment_sessions SET status = 'ACTIVE', queue_position = 0, expires_at = ? WHERE status = 'QUEUED';`, [new Date(Date.now() + 300000).toISOString()]);
+  console.log('[✓] Configured primary payee to baqirab224@okaxis (Alumni Cell KJSSE), disabled queue limits, and unblocked all devices.');
 } catch (cfgErr) {
   console.warn('[!] Failed to set payee VPA:', cfgErr.message);
 }

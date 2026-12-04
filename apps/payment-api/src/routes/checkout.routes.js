@@ -432,7 +432,7 @@ export async function checkUpiServerHealth(ctx, enabledMethods = [], sellingMode
 export function registerCheckoutRoutes(server, ctx) {
   // GET /api/v1/checkout/:id/state
   server.get('/api/v1/checkout/:id/state', async (req, res, params) => {
-    const session = ctx.sessionRepo.findById(params.id);
+    let session = ctx.sessionRepo.findById(params.id);
     if (!session) {
       HttpServer.json(res, 404, { error: `Checkout session not found: ${params.id}` });
       return;
@@ -461,6 +461,18 @@ export function registerCheckoutRoutes(server, ctx) {
         }
       });
       return;
+    }
+
+    // When queue mode is disabled (e.g. concurrent event checkouts), promote any QUEUED session immediately to ACTIVE
+    if (process.env.YOUPI_DISABLE_QUEUE === 'true' && session.status === PaymentStatus.QUEUED && ctx.sessionRepo) {
+      const accId = session.receivingAccountId || ctx.accountRepo?.findActiveForMerchant?.(session.merchantId)?.id;
+      if (accId) {
+        const resSlot = ctx.sessionRepo.acquireSlotAtomic(session.id, accId, ctx.timingEngine?.activeDurationMs || 300000);
+        session = ctx.sessionRepo.findById(session.id) || session;
+        if (resSlot?.expiresAt && ctx.timingEngine) {
+          ctx.timingEngine.startActiveTimer(session.id, resSlot.expiresAt);
+        }
+      }
     }
 
     // Authoritative Server-Side Expiration Enforcer
@@ -642,7 +654,7 @@ export function registerCheckoutRoutes(server, ctx) {
     const requestingDeviceId = req.headers['x-device-id'] || null;
     let hasActiveSessionConflict = false;
     let conflictingSession = null;
-    const conflictingActive = ctx.sessionRepo.findConflictingActiveSession
+    const conflictingActive = (process.env.YOUPI_DISABLE_QUEUE !== 'true' && ctx.sessionRepo.findConflictingActiveSession)
       ? ctx.sessionRepo.findConflictingActiveSession({
           customerId: session.customerId,
           deviceId: requestingDeviceId || session.deviceId || null,
