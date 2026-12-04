@@ -712,7 +712,15 @@ export function registerPollerRoutes(server, ctx) {
 
     // Canonical runtime URL derivation (Part C2)
     const runtime = resolveRuntimeUrls(merchant?.branding || {});
-    const baseUrl = runtime.apiUrl;
+    let baseUrl = runtime.apiUrl;
+    const forwardedHost = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().trim();
+    const forwardedProto = (req.headers['x-forwarded-proto'] || 'https').toString().split(',')[0].trim();
+    const publicEnvUrl = (process.env.PUBLIC_APP_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+    if (publicEnvUrl && (!baseUrl || baseUrl.includes('localhost') || baseUrl.includes('127.0.0.1'))) {
+      baseUrl = publicEnvUrl;
+    } else if (forwardedHost && !forwardedHost.includes('localhost') && !forwardedHost.includes('127.0.0.1') && (!baseUrl || baseUrl.includes('localhost') || baseUrl.includes('127.0.0.1'))) {
+      baseUrl = `${forwardedProto || 'https'}://${forwardedHost}`;
+    }
     const token = enrollmentSecret;
     const sessionId = crypto.randomUUID();
     const expiresAt = Date.now() + (10 * 60 * 1000); // 10 minutes

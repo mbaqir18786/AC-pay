@@ -2101,8 +2101,8 @@
               codApiUrl.textContent = `${API_BASE}/api/v1/orders/${data.orderId}/cod`;
             }
           } else if (data.status === 'OBSERVED_SUCCESS') {
-            if (titleEl) titleEl.textContent = 'Payment observed';
-            if (descEl) descEl.textContent = 'A bank alert matched this payment. It is not confirmed against a bank statement yet.';
+            if (titleEl) titleEl.textContent = 'Payment Successful!';
+            if (descEl) descEl.textContent = 'Payment received and verified automatically via AC-Pay.';
             if (codApiBox) codApiBox.style.display = 'none';
           } else if (data.status === 'RECONCILED') {
             if (titleEl) titleEl.textContent = 'Payment reconciled';

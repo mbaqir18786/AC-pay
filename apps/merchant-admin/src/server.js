@@ -212,7 +212,7 @@ export class AdminServer {
           headers: {
             ...sanitizedForwardHeaders(req, targetUrl.host),
             'x-merchant-id': req.headers['x-merchant-id'] || defaultMerchantId,
-            'x-forwarded-host': req.headers.host || '',
+            'x-forwarded-host': req.headers['x-forwarded-host'] || req.headers.host || '',
             'x-forwarded-proto': req.headers['x-forwarded-proto'] || 'http'
           }
         }, (proxyRes) => {

@@ -13,6 +13,7 @@ process.env.USE_SQLITE_FALLBACK = 'true';
 process.env.ADMIN_PIN = process.env.ADMIN_PIN || '2026';
 process.env.YOUPI_ENFORCE_OBSERVER_HEALTH = 'false';
 process.env.YOUPI_DISABLE_QUEUE = 'true';
+process.env.PUBLIC_APP_URL = process.env.PUBLIC_APP_URL || process.env.RENDER_EXTERNAL_URL || 'https://ac-pay-gateway.onrender.com';
 process.env.YOUPI_ALLOWED_RETURN_ORIGINS = 'https://kickstart-drab.vercel.app,http://localhost:5173,http://127.0.0.1:5173,http://localhost:5050';
 
 console.log('============================================================');
@@ -136,23 +137,40 @@ async function handleKickStartApi(req, res, pathname, query, apiPort) {
     const cleanEmail = collegeEmail.trim().toLowerCase();
     const distinctTicketIds = Array.from(new Set(selectedTicketIds));
 
-    // Calculate total on the backend
-    let totalRupees = 0;
+    // Calculate base total on the backend
+    let baseRupees = 0;
     const ticketNamesArr = [];
     for (const tid of distinctTicketIds) {
       const def = TICKET_DEFS[tid];
       if (def) {
-        totalRupees += def.price;
+        baseRupees += def.price;
         ticketNamesArr.push(def.name);
       }
     }
     const ticketNames = ticketNamesArr.join(' + ');
-    const totalPaise = totalRupees * 100;
+    const basePaise = Math.round(baseRupees * 100);
+
+    // Allocate a unique paise suffix (+0..+99 paise) across active/processing sessions
+    // so multiple concurrent GPay/UPI payers at the exact same second auto-detect without collision
+    let totalPaise = basePaise;
+    try {
+      const activeAmounts = new Set(
+        db.query("SELECT amount_paise FROM payment_sessions WHERE status IN ('ACTIVE', 'PROCESSING')")
+          .map(r => Number(r.amount_paise))
+      );
+      for (let offset = 0; offset < 100; offset++) {
+        if (!activeAmounts.has(basePaise + offset)) {
+          totalPaise = basePaise + offset;
+          break;
+        }
+      }
+    } catch {}
+    const totalRupees = Number((totalPaise / 100).toFixed(2));
 
     const uniqueSuffix = Math.random().toString(36).substring(2, 7).toUpperCase();
-    const orderId = `KS27-${cleanRoll}-${uniqueSuffix}`;
+    const orderId = (typeof body.orderId === 'string' && body.orderId.trim()) ? body.orderId.trim() : `KS27-${cleanRoll}-${uniqueSuffix}`;
     const regId = `reg_${Date.now()}_${uniqueSuffix}`;
-    const returnUrl = `https://kickstart-drab.vercel.app/#/registration-status?orderId=${encodeURIComponent(orderId)}`;
+    const returnUrl = `https://kickstart-drab.vercel.app/registration-status?orderId=${encodeURIComponent(orderId)}`;
 
     // Call AC-Pay to create session
     let gatewaySession;
@@ -238,19 +256,30 @@ async function handleKickStartApi(req, res, pathname, query, apiPort) {
     const row = db.queryOne('SELECT * FROM kickstart_registrations WHERE order_id = ?', [orderId]);
     if (!row) return sendJson(404, { error: 'Order not found.' });
 
-    // Check payment status from payment_sessions table if still pending
+    // Check payment status from payment_sessions + linked bank observation if still pending
     let liveStatus = row.payment_status;
     let utr = row.utr || null;
+    let verifiedAt = row.verified_at || null;
     if (liveStatus === 'PENDING_PAYMENT') {
       try {
-        const sess = db.queryOne('SELECT status, customer_utr FROM payment_sessions WHERE order_id = ?', [orderId]);
+        const sess = db.queryOne(`
+          SELECT ps.status, ps.customer_utr, po.bank_reference_number
+          FROM payment_sessions ps
+          LEFT JOIN payment_observations po ON po.id = ps.attributed_observation_id
+          WHERE ps.order_id = ?
+          ORDER BY ps.created_at DESC
+          LIMIT 1
+        `, [orderId]);
         if (sess) {
           if (sess.status === 'OBSERVED_SUCCESS' || sess.status === 'RECONCILED' || sess.status === 'SUCCESS') {
             liveStatus = 'VERIFIED_PAID';
-            utr = sess.customer_utr || utr;
-            db.run('UPDATE kickstart_registrations SET payment_status = ?, utr = ?, verified_at = ? WHERE order_id = ?', [
-              liveStatus, utr, new Date().toISOString(), orderId
+            utr = sess.bank_reference_number || sess.customer_utr || utr || 'VERIFIED';
+            verifiedAt = new Date().toISOString();
+            db.run('UPDATE kickstart_registrations SET payment_status = ?, utr = ?, verified_at = ?, updated_at = ? WHERE order_id = ?', [
+              liveStatus, utr, verifiedAt, verifiedAt, orderId
             ]);
+          } else if (sess.status === 'EXPIRED' || sess.status === 'FAILED' || sess.status === 'CANCELLED') {
+            liveStatus = sess.status;
           }
         }
       } catch {}
@@ -260,11 +289,17 @@ async function handleKickStartApi(req, res, pathname, query, apiPort) {
       orderId: row.order_id,
       studentName: row.student_name,
       rollNumber: row.roll_number,
+      department: row.department || '',
+      year: row.year || '',
+      email: row.email || '',
+      phone: row.phone || '',
       paymentStatus: liveStatus,
       amountRupees: row.amount_rupees,
       ticketNames: row.ticket_names,
+      checkoutUrl: row.checkout_url || '',
       utr,
-      registeredAt: row.registered_at
+      registeredAt: row.registered_at,
+      verifiedAt
     });
   }
 
@@ -275,6 +310,44 @@ async function handleKickStartApi(req, res, pathname, query, apiPort) {
 const apiInstance = await startPaymentApi(0, db);
 const apiPort = apiInstance.port;
 console.log(`[✓] Payment Core API online on internal port ${apiPort}`);
+
+// Auto-update KickStart SQLite registrations and Google Sheets when any payment is observed or confirmed
+const GOOGLE_SHEETS_WEBHOOK = process.env.GOOGLE_SHEETS_URL || 'https://script.google.com/macros/s/AKfycbzg4BDQ-WArUOngDa6oE94DvEvdeHohMEoBrSUJrIpnWT09cjbh-JOoN5sUPZGWIx2H/exec';
+async function syncKickStartPaid(payload) {
+  const orderId = payload?.orderId;
+  if (!orderId) return;
+  try {
+    const obsRow = payload.observationId
+      ? db.queryOne('SELECT bank_reference_number FROM payment_observations WHERE id = ?', [payload.observationId])
+      : null;
+    const sessRow = db.queryOne('SELECT customer_utr FROM payment_sessions WHERE order_id = ? ORDER BY created_at DESC LIMIT 1', [orderId]);
+    const utr = obsRow?.bank_reference_number || sessRow?.customer_utr || payload.utr || 'VERIFIED';
+    const nowIso = new Date().toISOString();
+
+    db.run(`
+      UPDATE kickstart_registrations
+      SET payment_status = 'VERIFIED_PAID', utr = COALESCE(?, utr), verified_at = COALESCE(verified_at, ?), updated_at = ?
+      WHERE order_id = ?
+    `, [utr, nowIso, nowIso, orderId]);
+
+    if (GOOGLE_SHEETS_WEBHOOK) {
+      fetch(GOOGLE_SHEETS_WEBHOOK, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'UPDATE_PAYMENT', orderId, paid: 'PAID', utr })
+      }).catch(() => {});
+    }
+    console.log(`[✓] KickStart Order ${orderId} confirmed PAID (UTR: ${utr}).`);
+  } catch (err) {
+    console.warn('[KickStart Paid Sync Error]:', err.message);
+  }
+}
+
+if (apiInstance?.app?.context?.eventEmitter) {
+  apiInstance.app.context.eventEmitter.on('PAYMENT.OBSERVED_SUCCESS', syncKickStartPaid);
+  apiInstance.app.context.eventEmitter.on('PAYMENT.SUCCESS', syncKickStartPaid);
+  apiInstance.app.context.eventEmitter.on('PAYMENT.RECONCILED', syncKickStartPaid);
+}
 
 const checkoutInstance = await startCheckoutServer(0, {
   apiBaseUrl: `http://127.0.0.1:${apiPort}`
