@@ -88,6 +88,34 @@ const TICKET_DEFS = {
   mock: { id: 'mock', name: 'Mock Interview', price: Number(process.env.KICKSTART_PRICE_MOCK || 3), desc: 'Full-simulation trial interview with real-time alumni feedback and scoring rubrics.', tags: 'Aptitude + Simulation + GD', badge: 'Recommended', icon: '🎯' }
 };
 
+// Synchronous reservation lock prevents two concurrent requests at the exact same millisecond
+// from ever allocating the same unique amount before payment_sessions row insertion completes.
+const inFlightPaiseReservations = new Map();
+
+function allocateUniquePaise(basePaise) {
+  const now = Date.now();
+  for (const [amt, expiresAt] of inFlightPaiseReservations.entries()) {
+    if (expiresAt <= now) inFlightPaiseReservations.delete(amt);
+  }
+
+  let activeAmounts = new Set();
+  try {
+    activeAmounts = new Set(
+      db.query("SELECT amount_paise FROM payment_sessions WHERE status IN ('ACTIVE', 'PROCESSING')")
+        .map(r => Number(r.amount_paise))
+    );
+  } catch {}
+
+  for (let offset = 0; offset < 500; offset++) {
+    const candidate = basePaise + offset;
+    if (!activeAmounts.has(candidate) && !inFlightPaiseReservations.has(candidate)) {
+      inFlightPaiseReservations.set(candidate, now + 15000);
+      return candidate;
+    }
+  }
+  return basePaise;
+}
+
 // KickStart API Request Handler
 async function handleKickStartApi(req, res, pathname, query, apiPort) {
   // Enable full CORS for KickStart frontend on Vercel
@@ -150,21 +178,9 @@ async function handleKickStartApi(req, res, pathname, query, apiPort) {
     const ticketNames = ticketNamesArr.join(' + ');
     const basePaise = Math.round(baseRupees * 100);
 
-    // Allocate a unique paise suffix (+0..+99 paise) across active/processing sessions
-    // so multiple concurrent GPay/UPI payers at the exact same second auto-detect without collision
-    let totalPaise = basePaise;
-    try {
-      const activeAmounts = new Set(
-        db.query("SELECT amount_paise FROM payment_sessions WHERE status IN ('ACTIVE', 'PROCESSING')")
-          .map(r => Number(r.amount_paise))
-      );
-      for (let offset = 0; offset < 100; offset++) {
-        if (!activeAmounts.has(basePaise + offset)) {
-          totalPaise = basePaise + offset;
-          break;
-        }
-      }
-    } catch {}
+    // Atomically allocate a unique paise amount across active/processing & in-flight sessions
+    // so even 200+ students clicking Pay at the exact same millisecond get distinct amounts
+    const totalPaise = allocateUniquePaise(basePaise);
     const totalRupees = Number((totalPaise / 100).toFixed(2));
 
     const uniqueSuffix = Math.random().toString(36).substring(2, 7).toUpperCase();
@@ -190,6 +206,9 @@ async function handleKickStartApi(req, res, pathname, query, apiPort) {
           source: 'KICKSTART_EVENT_PORTAL',
           rollNumber: cleanRoll,
           studentName: fullName.trim(),
+          collegeEmail: cleanEmail,
+          department: (department || '').toUpperCase(),
+          year: (year || '').toUpperCase(),
           selectedTicketIds: distinctTicketIds,
           ticketNames
         }
@@ -213,6 +232,8 @@ async function handleKickStartApi(req, res, pathname, query, apiPort) {
     } catch (err) {
       console.error('[KickStart Register Error]:', err.message);
       return sendJson(502, { error: 'Failed to create payment session.', details: err.message });
+    } finally {
+      inFlightPaiseReservations.delete(totalPaise);
     }
 
     const paymentId = gatewaySession.paymentId || gatewaySession.id || gatewaySession.sessionId;
